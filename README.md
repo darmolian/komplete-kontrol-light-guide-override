@@ -15,6 +15,25 @@ This is an unofficial utility. It targets the S88 MK2 (`USB 17cc:1630`), not
 the MK1, MK3, S49, or S61. It changes volatile lighting state only and does not
 write firmware.
 
+## Why this project exists
+
+Sending an OFF command directly to the keyboard works only until something
+writes a newer lighting profile. The keyboard's lighting state is volatile,
+and Native Instruments software can restore the MIDI-mode color after a
+template change, instrument or DAW transition, keyboard reconnect, or restart
+of `NIHostIntegrationAgent`. A utility that sends the command once therefore
+cannot provide a persistent override, while one that continuously resends it
+competes with Native Instruments for control of the device.
+
+This project enforces OFF at the source instead: it changes only the MIDI-mode
+color fields in each relevant report produced by `NIHostIntegrationAgent` and
+allows its other lighting traffic to pass through. A supervisor restores the
+override after agent restarts and across Windows sign-ins and reboots. It waits
+for the interactive desktop before touching the agent or keyboard, and it
+unloads and detaches cleanly during sign-out, restart, and shutdown. This makes
+the behavior persistent without suppressing NKS/instrument Light Guide data or
+running HID writes continuously.
+
 ## How it works
 
 Native Instruments restores the MIDI-mode color through a vendor-specific HID
