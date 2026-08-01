@@ -1,4 +1,4 @@
-# S88 MK2 MIDI Light Guide Override
+# Komplete Kontrol Light Guide Override
 
 This project keeps the MIDI-mode Light Guide off on a Native Instruments
 Komplete Kontrol S88 MK2 connected to Windows. It removes the otherwise

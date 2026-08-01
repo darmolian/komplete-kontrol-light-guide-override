@@ -12,6 +12,11 @@ license = { text = "MIT" }
 authors = [{ name = "s88mk2-lights contributors" }]
 dependencies = ["hidapi>=0.14.0"]
 
+[project.urls]
+Homepage = "https://github.com/darmolian/komplete-kontrol-light-guide-override"
+Repository = "https://github.com/darmolian/komplete-kontrol-light-guide-override"
+Issues = "https://github.com/darmolian/komplete-kontrol-light-guide-override/issues"
+
 [project.optional-dependencies]
 build = ["pyinstaller>=6.0,<7"]
 
