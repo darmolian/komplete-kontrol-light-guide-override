@@ -22,6 +22,45 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "Run this installer from an elevated PowerShell (Run as administrator)."
 }
 
+function Get-SupervisorProcesses {
+    return @(
+        Get-CimInstance Win32_Process `
+            -Filter "Name = 's88-nihia-supervisor.exe'" `
+            -ErrorAction SilentlyContinue
+    )
+}
+
+function Stop-AllSupervisorInstances {
+    param([Parameter(Mandatory)][string] $ControlExecutablePath)
+
+    $running = @(Get-SupervisorProcesses)
+    if ($running.Count -eq 0) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $ControlExecutablePath -PathType Leaf)) {
+        throw "Supervisor processes are running, but no control executable is available."
+    }
+
+    $stopDeadline = (Get-Date).AddSeconds(15)
+    do {
+        # Repeating this also drains multiple instances installed before the
+        # stop-all control command existed.
+        $stopRequest = Start-Process `
+            -FilePath $ControlExecutablePath `
+            -ArgumentList "--request-stop" `
+            -WindowStyle Hidden `
+            -Wait `
+            -PassThru
+        Start-Sleep -Milliseconds 250
+        $running = @(Get-SupervisorProcesses)
+    } while ($running.Count -gt 0 -and (Get-Date) -lt $stopDeadline)
+
+    if ($running.Count -gt 0) {
+        $processIds = ($running.ProcessId -join ", ")
+        throw "Supervisor process(es) did not stop cleanly: $processIds"
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($FridaPath)) {
     $fridaCommand = Get-Command frida.exe -ErrorAction SilentlyContinue
     if ($null -eq $fridaCommand) {
@@ -129,37 +168,10 @@ try {
 
     $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($null -ne $existingTask) {
-        if (Test-Path -LiteralPath $supervisorPath -PathType Leaf) {
-            $stopRequest = Start-Process `
-                -FilePath $supervisorPath `
-                -ArgumentList "--request-stop" `
-                -WindowStyle Hidden `
-                -Wait `
-                -PassThru
-            $stopRequestExitCode = $stopRequest.ExitCode
-            if ($stopRequestExitCode -eq 0) {
-                $stopDeadline = (Get-Date).AddSeconds(10)
-                do {
-                    Start-Sleep -Milliseconds 200
-                    $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-                } while (
-                    $null -ne $existingTask -and
-                    $existingTask.State -eq "Running" -and
-                    (Get-Date) -lt $stopDeadline
-                )
-                if ($null -ne $existingTask -and $existingTask.State -eq "Running") {
-                    throw "The existing supervisor did not stop cleanly within ten seconds."
-                }
-            }
-            else {
-                Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            }
-        }
-        else {
-            # One-time migration from the original PowerShell/Frida CLI task.
-            Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        }
+        # Prevent the old one-minute restart policy from racing cleanup.
+        Disable-ScheduledTask -TaskName $taskName | Out-Null
     }
+    Stop-AllSupervisorInstances -ControlExecutablePath $builtSupervisorPath
 
     if (-not (Test-Path -LiteralPath $installDirectory -PathType Container)) {
         New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
@@ -192,8 +204,6 @@ $settings = New-ScheduledTaskSettingsSet `
     -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew `
-    -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
     -StartWhenAvailable
 $settings.CimInstanceProperties["AllowHardTerminate"].Value = $false
 

@@ -12,36 +12,57 @@ $runtimeFiles = @(
 )
 $supervisorPath = Join-Path $installDirectory "s88-nihia-supervisor.exe"
 
-$task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-if ($null -ne $task) {
-    if (Test-Path -LiteralPath $supervisorPath -PathType Leaf) {
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "Run this remover from an elevated PowerShell (Run as administrator)."
+}
+
+function Get-SupervisorProcesses {
+    return @(
+        Get-CimInstance Win32_Process `
+            -Filter "Name = 's88-nihia-supervisor.exe'" `
+            -ErrorAction SilentlyContinue
+    )
+}
+
+function Stop-AllSupervisorInstances {
+    param([Parameter(Mandatory)][string] $ControlExecutablePath)
+
+    $running = @(Get-SupervisorProcesses)
+    if ($running.Count -eq 0) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $ControlExecutablePath -PathType Leaf)) {
+        throw "Supervisor processes are running, but no control executable is available."
+    }
+
+    $stopDeadline = (Get-Date).AddSeconds(15)
+    do {
         $stopRequest = Start-Process `
-            -FilePath $supervisorPath `
+            -FilePath $ControlExecutablePath `
             -ArgumentList "--request-stop" `
             -WindowStyle Hidden `
             -Wait `
             -PassThru
-        if ($stopRequest.ExitCode -eq 0) {
-            $stopDeadline = (Get-Date).AddSeconds(10)
-            do {
-                Start-Sleep -Milliseconds 200
-                $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            } while (
-                $null -ne $task -and
-                $task.State -eq "Running" -and
-                (Get-Date) -lt $stopDeadline
-            )
-            if ($null -ne $task -and $task.State -eq "Running") {
-                throw "The supervisor did not stop cleanly within ten seconds."
-            }
-        }
-        else {
-            Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        }
+        Start-Sleep -Milliseconds 250
+        $running = @(Get-SupervisorProcesses)
+    } while ($running.Count -gt 0 -and (Get-Date) -lt $stopDeadline)
+
+    if ($running.Count -gt 0) {
+        $processIds = ($running.ProcessId -join ", ")
+        throw "Supervisor process(es) did not stop cleanly: $processIds"
     }
-    else {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    }
+}
+
+$task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($null -ne $task) {
+    Disable-ScheduledTask -TaskName $taskName | Out-Null
+}
+
+Stop-AllSupervisorInstances -ControlExecutablePath $supervisorPath
+
+if ($null -ne $task) {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     Write-Host "Removed scheduled task: $taskName"
 }

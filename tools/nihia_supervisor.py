@@ -5,17 +5,18 @@ from __future__ import annotations
 import argparse
 import ctypes
 from ctypes import wintypes
+import os
 from pathlib import Path
 import subprocess
 import threading
 import time
-from typing import Any
-
-import frida
+from typing import Any, Callable
+import uuid
 
 
 WINDOW_CLASS = "S88Mk2LightsSupervisorWindow"
 WINDOW_TITLE = "S88 MK2 NIHostIntegrationAgent Light Override Supervisor"
+MUTEX_NAME = r"Local\S88Mk2LightsSupervisor"
 PROCESS_NAME = "NIHostIntegrationAgent.exe"
 
 WM_CLOSE = 0x0010
@@ -29,6 +30,7 @@ DESKTOP_READOBJECTS = 0x0001
 CREATE_NO_WINDOW = 0x08000000
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+ERROR_ALREADY_EXISTS = 183
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -44,8 +46,13 @@ user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.DestroyWindow.restype = wintypes.BOOL
 user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 user32.DispatchMessageW.restype = ctypes.c_ssize_t
-user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.GetMessageW.argtypes = [
     ctypes.POINTER(wintypes.MSG),
     wintypes.HWND,
@@ -67,6 +74,10 @@ user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
 user32.TranslateMessage.restype = wintypes.BOOL
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+kernel32.ReleaseMutex.restype = wintypes.BOOL
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -101,15 +112,46 @@ kernel32.Process32NextW.restype = wintypes.BOOL
 
 
 class Log:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, instance_id: str | None = None) -> None:
         self.path = path
+        self.process_id = os.getpid()
+        self.instance_id = instance_id or uuid.uuid4().hex[:8]
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def write(self, message: str) -> None:
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with self._lock, self.path.open("a", encoding="utf-8") as stream:
-            stream.write(f"[{timestamp}] {message}\n")
+            stream.write(
+                f"[{timestamp}] [pid={self.process_id} instance={self.instance_id}] "
+                f"{message}\n"
+            )
+
+
+class SupervisorMutex:
+    """Own the per-session singleton boundary for all Frida and HID work."""
+
+    def __init__(self, handle: int) -> None:
+        self.handle: int | None = handle
+
+    @classmethod
+    def try_acquire(cls, name: str = MUTEX_NAME) -> SupervisorMutex | None:
+        ctypes.set_last_error(0)
+        handle = kernel32.CreateMutexW(None, True, name)
+        error = ctypes.get_last_error()
+        if not handle:
+            raise ctypes.WinError(error)
+        if error == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return cls(handle)
+
+    def close(self) -> None:
+        if self.handle is None:
+            return
+        handle, self.handle = self.handle, None
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
 
 
 def interactive_desktop_ready() -> bool:
@@ -261,6 +303,10 @@ class FridaSupervisor:
         try:
             if not self._wait_for_desktop():
                 return
+
+            # Import only after singleton ownership and desktop gating. A
+            # rejected duplicate does not initialize Frida at all.
+            import frida
 
             hook_source = self.hook_path.read_text(encoding="utf-8")
             self.log.write("Initializing the local Frida device.")
@@ -431,16 +477,46 @@ class WindowHost:
             raise ctypes.WinError(ctypes.get_last_error())
 
         self.stop_event.set()
-        worker.join(timeout=3.0)
+        # Do not let main release the named mutex while detach or a helper
+        # invocation is still unwinding. Installer/removal code has its own
+        # bounded wait and will fail safely instead of overlapping instances.
+        worker.join()
         return 0
 
 
+def find_supervisor_windows() -> list[int]:
+    """Return every legacy or current supervisor control window in this session."""
+
+    windows: list[int] = []
+    previous: int | None = None
+    while True:
+        hwnd = user32.FindWindowExW(None, previous, None, WINDOW_TITLE)
+        if not hwnd:
+            return windows
+        windows.append(int(hwnd))
+        previous = int(hwnd)
+
+
+def post_stop_to_windows(
+    windows: list[int],
+    post_message: Callable[[int, int, int, int], int] | None = None,
+) -> None:
+    if post_message is None:
+        post_message = user32.PostMessageW
+    failures: list[int] = []
+    for hwnd in windows:
+        if not post_message(hwnd, WM_CLOSE, 0, 0):
+            failures.append(hwnd)
+    if failures:
+        handles = ", ".join(str(hwnd) for hwnd in failures)
+        raise RuntimeError(f"Unable to request shutdown from window(s): {handles}")
+
+
 def request_existing_supervisor_stop() -> int:
-    hwnd = user32.FindWindowW(None, WINDOW_TITLE)
-    if not hwnd:
+    windows = find_supervisor_windows()
+    if not windows:
         return 1
-    if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
-        raise ctypes.WinError(ctypes.get_last_error())
+    post_stop_to_windows(windows)
     return 0
 
 
@@ -475,25 +551,43 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Retry intervals must be greater than zero.")
 
     log = Log(args.log_path)
-    for label, path in (("Frida hook", args.hook_path), ("S88 helper", args.helper_path)):
-        if not path.is_file():
-            log.write(f"{label} was not found: {path}")
-            return 1
-
-    stop_event = threading.Event()
-    supervisor = FridaSupervisor(
-        args.hook_path,
-        args.helper_path,
-        log,
-        stop_event,
-        args.retry_seconds,
-        args.desktop_poll_seconds,
-    )
     try:
-        return WindowHost(supervisor, log).run()
+        singleton = SupervisorMutex.try_acquire()
     except Exception as exc:
-        log.write(f"Supervisor fatal error: {exc}")
+        log.write(f"Unable to acquire the supervisor singleton: {exc}")
         return 1
+    if singleton is None:
+        log.write(
+            "Another supervisor instance already owns the singleton; "
+            "exiting without Frida or HID activity."
+        )
+        return 0
+
+    try:
+        for label, path in (
+            ("Frida hook", args.hook_path),
+            ("S88 helper", args.helper_path),
+        ):
+            if not path.is_file():
+                log.write(f"{label} was not found: {path}")
+                return 1
+
+        stop_event = threading.Event()
+        supervisor = FridaSupervisor(
+            args.hook_path,
+            args.helper_path,
+            log,
+            stop_event,
+            args.retry_seconds,
+            args.desktop_poll_seconds,
+        )
+        try:
+            return WindowHost(supervisor, log).run()
+        except Exception as exc:
+            log.write(f"Supervisor fatal error: {exc}")
+            return 1
+    finally:
+        singleton.close()
 
 
 if __name__ == "__main__":

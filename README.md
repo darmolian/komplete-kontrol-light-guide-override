@@ -65,6 +65,12 @@ it does not touch Frida or the keyboard during Automatic Restart Sign-On,
 the lock screen, or other pre-desktop startup processing. If the NI agent
 restarts, the supervisor reattaches and reapplies the one-shot OFF state.
 
+Before any Frida or HID work, the supervisor acquires a named Windows mutex.
+An accidental second launch records its own process and instance ID, then exits
+without attaching another hook or opening the keyboard. The scheduled task
+does not automatically restart a failed supervisor; this avoids restart races,
+while the running supervisor still handles NI agent restarts itself.
+
 During sign-out, restart, or shutdown, the supervisor receives Windows
 session-end notification, stops new work, unloads the Frida script, explicitly
 detaches the Frida session, and exits. Task Scheduler hard termination is
@@ -169,6 +175,35 @@ Detaching Frida session.
 Frida session detached.
 Supervisor stopped cleanly.
 ```
+
+### Temporarily stop the override
+
+To stop the override for the rest of the current Windows session, open an
+elevated PowerShell and run:
+
+```powershell
+Start-Process `
+  "$env:ProgramData\S88Mk2Lights\s88-nihia-supervisor.exe" `
+  -ArgumentList "--request-stop" `
+  -Verb RunAs `
+  -Wait
+```
+
+This uses the supervisor's clean shutdown path: it unloads the Frida script,
+detaches every matching session, and exits. The task remains enabled but does
+not automatically restart the supervisor, so it stays stopped until the next
+Windows logon or a manual start. Avoid Task Scheduler's **End** command and
+direct process termination because they can bypass cleanup.
+
+To start it again during the current session:
+
+```powershell
+Start-ScheduledTask `
+  -TaskName "S88 MK2 NIHostIntegrationAgent Light Override"
+```
+
+Use the log command from the verification step to confirm that a stop ended
+with `Supervisor stopped cleanly.`
 
 ## Updating
 

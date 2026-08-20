@@ -19,11 +19,22 @@ The installer deploys these runtime files to
 The scheduled task is named
 `S88 MK2 NIHostIntegrationAgent Light Override`. It runs under the installing
 interactive user with highest privileges and has hard termination disabled.
+Task Scheduler automatic process restart is also disabled; the supervisor's
+own retry loop handles restarts of `NIHostIntegrationAgent` without creating a
+second supervisor process.
 
 The supervisor's hidden top-level window receives Windows session-end
 messages. On confirmed sign-out or shutdown it stops retries and helper
 launches, unloads the Frida script, detaches the Frida session, and exits. A
 canceled shutdown leaves the supervisor running.
+
+A named per-session mutex is acquired before Frida initialization or direct-HID
+work. Duplicate launches exit without touching the agent or keyboard. Log lines
+include the supervisor PID and a short instance ID so lifecycle records from
+different processes can be distinguished. Installer, update, and removal
+cleanup sends a stop request to every legacy supervisor window and verifies
+that no `s88-nihia-supervisor.exe` process remains before replacing or deleting
+runtime files.
 
 ## Installer options
 
@@ -43,8 +54,9 @@ Run the installer from elevated PowerShell:
 
 The installer stages its entry scripts under the Windows temporary directory,
 builds standalone executables with PyInstaller, and removes the temporary build
-tree afterward. Reinstalling asks a running supervisor to stop through its
-hidden control window before replacing files.
+tree afterward. Reinstalling first disables the existing task to prevent a
+restart race, asks every running supervisor to stop through its hidden control
+window, and verifies process exit before replacing files.
 
 ## Direct-HID command-line utility
 
